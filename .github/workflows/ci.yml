@@ -1,0 +1,54 @@
+name: CI - build, push, update GitOps manifest
+
+on:
+  push:
+    branches: [main]
+    paths: ["app/**"]
+  pull_request:
+    paths: ["app/**"]
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install -r app/requirements.txt
+      - run: cd app && pytest -q
+
+  build-and-update:
+    needs: test
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Set lowercase image name
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/library-management" >> $GITHUB_ENV
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./app
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:${{ github.sha }}
+            ${{ env.IMAGE }}:latest
+      - name: Update dev overlay with new image tag (GitOps)
+        run: |
+          cd k8s/overlays/dev
+          sed -i "s/newTag: .*/newTag: ${{ github.sha }}/" kustomization.yaml
+          git config user.name  "github-actions"
+          git config user.email "actions@github.com"
+          git commit -am "ci: deploy ${{ github.sha }} to dev" || echo "nothing to commit"
+          git push
